@@ -1,0 +1,577 @@
+#!/usr/bin/env bash
+# matzip - Find where Korean legislators dine on the government's card
+#
+# Data source: https://restaurant.coroke.net/
+# Original reporting: OhmyNews, NewsRapa
+#
+# Usage: matzip <command> [options]
+# Run 'matzip help' for full usage.
+
+set -euo pipefail
+
+VERSION="0.1.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_DIR="${MATZIP_DATA_DIR:-$SCRIPT_DIR/data}"
+NOMINATIM_URL="https://nominatim.openstreetmap.org/search"
+SOURCE_URL="https://restaurant.coroke.net"
+
+# Output mode: text (default) or json
+OUTPUT="${MATZIP_OUTPUT:-text}"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+die() { echo "error: $*" >&2; exit 1; }
+
+need_jq() {
+  command -v jq >/dev/null 2>&1 || die "jq is required. Install: brew install jq / apt install jq"
+}
+
+data_file() {
+  local name="$1"
+  case "$name" in
+    assembly) echo "$DATA_DIR/restaurant_map_data.json" ;;
+    press)    echo "$DATA_DIR/press_meal_map_data.json" ;;
+    jinsook)  echo "$DATA_DIR/jinsook_map_data.json" ;;
+    visitors) echo "$DATA_DIR/restaurant_visitors.json" ;;
+    *) die "Unknown dataset: $name" ;;
+  esac
+}
+
+check_data() {
+  for f in restaurant_map_data.json press_meal_map_data.json jinsook_map_data.json restaurant_visitors.json; do
+    [ -f "$DATA_DIR/$f" ] || die "Data not found: $DATA_DIR/$f"
+  done
+}
+
+# Format won amount for display
+fmt_won() {
+  local amount=$1
+  if [ "$amount" -ge 100000000 ]; then
+    echo "$(echo "scale=1; $amount / 100000000" | bc)억원"
+  elif [ "$amount" -ge 10000 ]; then
+    echo "$(echo "$amount / 10000" | bc)만원"
+  else
+    printf "%'d원" "$amount"
+  fi
+}
+
+# Merge all source files into a single stream, tagged with source
+all_restaurants() {
+  local source="${1:-all}"
+  case "$source" in
+    all)
+      jq -c '.[] + {source:"assembly"}' "$(data_file assembly)"
+      jq -c '.[] + {source:"press"}' "$(data_file press)"
+      jq -c '.[] + {source:"jinsook"}' "$(data_file jinsook)"
+      ;;
+    assembly|press|jinsook)
+      jq -c ".[] + {source:\"$source\"}" "$(data_file "$source")"
+      ;;
+    *) die "Invalid source: $source. Use: all, assembly, press, jinsook" ;;
+  esac
+}
+
+# Geocode address via Nominatim. Prints "lat lng" or exits.
+geocode_address() {
+  local addr="$1"
+  local encoded
+  encoded=$(printf '%s' "$addr" | python3 -c "import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip()))" 2>/dev/null \
+    || printf '%s' "$addr" | sed 's/ /%20/g')
+  local result http_code
+  result=$(curl -s -w '\n%{http_code}' -H "User-Agent: matzip/$VERSION" \
+    "${NOMINATIM_URL}?q=${encoded}&format=json&limit=1&countrycodes=kr")
+  http_code=$(echo "$result" | tail -1)
+  result=$(echo "$result" | sed '$d')
+
+  if [ "$http_code" != "200" ]; then
+    die "Geocoding API error (HTTP $http_code). Nominatim may be rate-limiting or unavailable. Try again in a few seconds, or use coordinates directly."
+  fi
+
+  # Validate JSON response
+  if ! echo "$result" | jq -e '.' >/dev/null 2>&1; then
+    die "Geocoding API returned invalid response. Try again later or use coordinates directly."
+  fi
+
+  local lat lng
+  lat=$(echo "$result" | jq -r '.[0].lat // empty')
+  lng=$(echo "$result" | jq -r '.[0].lon // empty')
+  [ -n "$lat" ] && [ -n "$lng" ] || die "Could not geocode address: '$addr'. Try a more specific address or use coordinates (lat lng)."
+  echo "$lat $lng"
+}
+
+# Parse location: either "lat lng" (two floats) or address string
+resolve_location() {
+  local input="$*"
+  # Check if input looks like two numbers
+  if echo "$input" | grep -qE '^-?[0-9]+\.?[0-9]*\s+-?[0-9]+\.?[0-9]*$'; then
+    echo "$input"
+  else
+    echo "Geocoding '$input'..." >&2
+    local coords
+    coords=$(geocode_address "$input")
+    echo "  → $coords" >&2
+    echo "$coords"
+  fi
+}
+
+# Haversine distance in km (uses python3 for floating point math)
+haversine() {
+  python3 -c "
+import math
+lat1,lon1,lat2,lon2 = $1,$2,$3,$4
+R=6371.0
+dlat=math.radians(lat2-lat1); dlon=math.radians(lon2-lon1)
+a=math.sin(dlat/2)**2+math.cos(math.radians(lat1))*math.cos(math.radians(lat2))*math.sin(dlon/2)**2
+print(f'{R*2*math.atan2(math.sqrt(a),math.sqrt(1-a)):.4f}')
+"
+}
+
+# Format a restaurant JSON object for text output
+fmt_restaurant() {
+  local json="$1" rank="${2:-}" dist="${3:-}"
+  local name addr members visits total avg lat lng source
+  name=$(echo "$json" | jq -r '.name')
+  addr=$(echo "$json" | jq -r '.addr // "N/A"')
+  members=$(echo "$json" | jq -r '.members // empty')
+  visits=$(echo "$json" | jq -r '.count')
+  total=$(echo "$json" | jq -r '.amount')
+  avg=$(echo "$json" | jq -r '.avg')
+  lat=$(echo "$json" | jq -r '.lat')
+  lng=$(echo "$json" | jq -r '.lng')
+  source=$(echo "$json" | jq -r '.source // "unknown"')
+
+  local src_label
+  case "$source" in
+    assembly) src_label="국회" ;;
+    press)    src_label="언론" ;;
+    jinsook)  src_label="이진숙" ;;
+    *)        src_label="$source" ;;
+  esac
+
+  local prefix="" suffix=""
+  [ -n "$rank" ] && prefix="#${rank} "
+  [ -n "$dist" ] && suffix=" (${dist}km)"
+
+  echo "${prefix}${name}${suffix} [${src_label}]"
+  echo "  Address:  $addr"
+  [ -n "$members" ] && echo "  Visitors: $members legislators"
+  echo "  Visits:   $visits times"
+  echo "  Total:    $(fmt_won "$total")"
+  echo "  Average:  $(fmt_won "$avg") per visit"
+  echo "  Location: $lat, $lng"
+  echo
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_search() {
+  local query="" n=20 source="all"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) n="$2"; shift 2 ;;
+      --source) source="$2"; shift 2 ;;
+      --json) OUTPUT=json; shift ;;
+      *) query="$query $1"; shift ;;
+    esac
+  done
+  query="$(echo "$query" | sed 's/^ //')"
+  [ -z "$query" ] && die "Usage: matzip search <query> [-n N] [--source SOURCE]"
+
+  check_data
+  local results
+  results=$(all_restaurants "$source" \
+    | jq -sc --arg q "$query" '
+      [.[] | select(
+        (.name | ascii_downcase | contains($q | ascii_downcase)) or
+        (.addr // "" | ascii_downcase | contains($q | ascii_downcase))
+      )]
+      | sort_by(-(.members // .count // 0))
+      | .[:'"$n"']
+    ')
+
+  local count
+  count=$(echo "$results" | jq 'length')
+
+  if [ "$OUTPUT" = "json" ]; then
+    echo "$results" | jq .
+    return
+  fi
+
+  if [ "$count" -eq 0 ]; then
+    echo "No restaurants found matching '$query'"
+    return
+  fi
+  echo "Found $count restaurants matching '$query':"
+  echo
+  local i=0
+  echo "$results" | jq -c '.[]' | while read -r r; do
+    i=$((i + 1))
+    fmt_restaurant "$r" "$i"
+  done
+}
+
+cmd_top() {
+  local n=10 sort="members" source="all"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) n="$2"; shift 2 ;;
+      --sort) sort="$2"; shift 2 ;;
+      --source) source="$2"; shift 2 ;;
+      --json) OUTPUT=json; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  # Validate sort field
+  case "$sort" in
+    members|amount|count|avg) ;;
+    *) die "Invalid sort field: $sort. Use: members, amount, count, avg" ;;
+  esac
+
+  check_data
+  local filter=""
+  [ "$sort" = "members" ] && filter='| select(.members != null)'
+
+  local results
+  results=$(all_restaurants "$source" \
+    | jq -sc "[.[] $filter] | sort_by(-.${sort}) | .[:${n}]")
+
+  if [ "$OUTPUT" = "json" ]; then
+    echo "$results" | jq .
+    return
+  fi
+
+  echo "Top $n restaurants by $sort:"
+  echo
+  local i=0
+  echo "$results" | jq -c '.[]' | while read -r r; do
+    i=$((i + 1))
+    fmt_restaurant "$r" "$i"
+  done
+}
+
+cmd_nearby() {
+  local km=3 n=20 source="all" location=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --km) km="$2"; shift 2 ;;
+      -n) n="$2"; shift 2 ;;
+      --source) source="$2"; shift 2 ;;
+      --json) OUTPUT=json; shift ;;
+      *) location="$location $1"; shift ;;
+    esac
+  done
+  location="$(echo "$location" | sed 's/^ //')"
+  [ -z "$location" ] && die "Usage: matzip nearby <address or lat lng> [--km K] [-n N]"
+
+  check_data
+  local coords lat lng
+  coords=$(resolve_location "$location")
+  lat=$(echo "$coords" | awk '{print $1}')
+  lng=$(echo "$coords" | awk '{print $2}')
+
+  # Compute all distances in one python3 call (fast)
+  local results
+  results=$(all_restaurants "$source" | python3 -c "
+import sys, json, math
+lat1, lon1, km, n = $lat, $lng, $km, $n
+data = [json.loads(line) for line in sys.stdin]
+def hav(lat2, lon2):
+    R=6371.0; dlat=math.radians(lat2-lat1); dlon=math.radians(lon2-lon1)
+    a=math.sin(dlat/2)**2+math.cos(math.radians(lat1))*math.cos(math.radians(lat2))*math.sin(dlon/2)**2
+    return R*2*math.atan2(math.sqrt(a),math.sqrt(1-a))
+results = []
+for r in data:
+    d = hav(r['lat'], r['lng'])
+    if d <= km:
+        r['distance_km'] = round(d, 4)
+        results.append(r)
+results.sort(key=lambda x: x['distance_km'])
+json.dump(results[:n], sys.stdout)
+")
+
+  local count
+  count=$(echo "$results" | jq 'length')
+
+  if [ "$OUTPUT" = "json" ]; then
+    echo "$results" | jq .
+    return
+  fi
+
+  if [ "$count" -eq 0 ]; then
+    echo "No restaurants found within ${km}km of ($lat, $lng)"
+    return
+  fi
+  echo "Found $count restaurants within ${km}km:"
+  echo
+  local i=0
+  echo "$results" | jq -c '.[]' | while read -r r; do
+    i=$((i + 1))
+    local dist
+    dist=$(echo "$r" | jq -r '.distance_km | . * 100 | floor / 100')
+    fmt_restaurant "$r" "$i" "$dist"
+  done
+}
+
+cmd_info() {
+  local name="" source="all"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --source) source="$2"; shift 2 ;;
+      --json) OUTPUT=json; shift ;;
+      *) name="$name $1"; shift ;;
+    esac
+  done
+  name="$(echo "$name" | sed 's/^ //')"
+  [ -z "$name" ] && die "Usage: matzip info <restaurant name>"
+
+  check_data
+  local matches
+  matches=$(all_restaurants "$source" \
+    | jq -sc --arg q "$name" '[.[] | select(.name | ascii_downcase | contains($q | ascii_downcase))]')
+
+  local match_count
+  match_count=$(echo "$matches" | jq 'length')
+
+  if [ "$match_count" -eq 0 ]; then
+    if [ "$OUTPUT" = "json" ]; then
+      echo "null"
+      return
+    fi
+    die "No restaurant found matching '$name'"
+  fi
+
+  # If multiple matches, show disambiguation list
+  if [ "$match_count" -gt 1 ] && [ "$OUTPUT" != "json" ]; then
+    echo "Found $match_count restaurants matching '$name':"
+    echo
+    local idx=0
+    echo "$matches" | jq -c '.[]' | while read -r m; do
+      idx=$((idx + 1))
+      local mname maddr msource
+      mname=$(echo "$m" | jq -r '.name')
+      maddr=$(echo "$m" | jq -r '.addr // "N/A"')
+      msource=$(echo "$m" | jq -r '.source')
+      echo "  [$idx] $mname — $maddr [$msource]"
+    done
+    echo
+    echo "Showing details for #1. Use a more specific name to narrow results."
+    echo
+  fi
+
+  local restaurant
+  restaurant=$(echo "$matches" | jq -c '.[0]')
+
+  # Get visitors
+  local rname
+  rname=$(echo "$restaurant" | jq -r '.name')
+  local visitors
+  visitors=$(jq -c --arg q "$rname" '
+    to_entries[] | select(.key == $q) | .value
+  ' "$(data_file visitors)" 2>/dev/null || echo "[]")
+  # Fallback to substring match if exact didn't work
+  if [ -z "$visitors" ] || [ "$visitors" = "" ]; then
+    visitors=$(jq -c --arg q "$name" '
+      to_entries[] | select(.key | ascii_downcase | contains($q | ascii_downcase)) | .value
+    ' "$(data_file visitors)" 2>/dev/null || echo "[]")
+  fi
+
+  if [ "$OUTPUT" = "json" ]; then
+    if [ "$match_count" -gt 1 ]; then
+      echo "$matches" | jq --argjson v "$(echo "$visitors" | jq -sc '.')" '[.[] | . + {visitors: ($v | .[0] // [])}]'
+    else
+      echo "$restaurant" | jq --argjson v "$(echo "$visitors" | jq -sc '.')" '. + {visitors: ($v | .[0] // [])}'
+    fi
+    return
+  fi
+
+  echo "=== $rname ==="
+  echo
+  fmt_restaurant "$restaurant"
+
+  if [ -n "$visitors" ] && [ "$visitors" != "[]" ]; then
+    local vcount
+    vcount=$(echo "$visitors" | jq 'length')
+    echo "Visitor details ($vcount legislators):"
+    echo "$visitors" | jq -c '.[:20][]' | while read -r v; do
+      local vname party ndates dates
+      vname=$(echo "$v" | jq -r '.name')
+      party=$(echo "$v" | jq -r '.party')
+      ndates=$(echo "$v" | jq '.dates | length')
+      dates=$(echo "$v" | jq -r '.dates[:5] | join(", ")')
+      local more=""
+      [ "$ndates" -gt 5 ] && more=" (+$((ndates - 5)) more)"
+      echo "  - $vname ($party) visited $ndates times: $dates$more"
+    done
+    [ "$(echo "$visitors" | jq 'length')" -gt 20 ] && echo "  ... and more"
+  fi
+}
+
+cmd_member() {
+  local name="" n=30
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) n="$2"; shift 2 ;;
+      --json) OUTPUT=json; shift ;;
+      *) name="$name $1"; shift ;;
+    esac
+  done
+  name="$(echo "$name" | sed 's/^ //')"
+  [ -z "$name" ] && die "Usage: matzip member <legislator name> [-n N]"
+
+  check_data
+  local results
+  results=$(jq -c --arg q "$name" '
+    [to_entries[] | .key as $restaurant |
+     .value[] | select(.name | contains($q)) |
+     {restaurant: $restaurant, name, party, visit_count: (.dates | length), dates}]
+    | sort_by(-.visit_count)
+    | .[:'"$n"']
+  ' "$(data_file visitors)")
+
+  if [ "$OUTPUT" = "json" ]; then
+    echo "$results" | jq .
+    return
+  fi
+
+  local count
+  count=$(echo "$results" | jq 'length')
+  if [ "$count" -eq 0 ]; then
+    echo "No visits found for member '$name'"
+    return
+  fi
+
+  echo "Restaurants visited by '$name':"
+  echo
+  local i=0
+  echo "$results" | jq -c '.[]' | while read -r r; do
+    i=$((i + 1))
+    local rest party vc dates more=""
+    rest=$(echo "$r" | jq -r '.restaurant')
+    party=$(echo "$r" | jq -r '.party')
+    vc=$(echo "$r" | jq -r '.visit_count')
+    dates=$(echo "$r" | jq -r '.dates[:3] | join(", ")')
+    [ "$vc" -gt 3 ] && more=" (+$((vc - 3)) more)"
+    echo "#$i $rest - $vc visits ($party)"
+    echo "    Dates: $dates$more"
+  done
+}
+
+cmd_geocode() {
+  local addr="$*"
+  [ -z "$addr" ] && die "Usage: matzip geocode <address>"
+  local coords
+  coords=$(geocode_address "$addr")
+  if [ "$OUTPUT" = "json" ]; then
+    local lat lng
+    lat=$(echo "$coords" | awk '{print $1}')
+    lng=$(echo "$coords" | awk '{print $2}')
+    echo "{\"lat\":$lat,\"lng\":$lng}"
+  else
+    echo "$coords"
+  fi
+}
+
+cmd_stats() {
+  check_data
+  if [ "$OUTPUT" = "json" ]; then
+    for src in assembly press jinsook; do
+      jq -c --arg s "$src" '{
+        source: $s,
+        restaurants: length,
+        total_spent: (map(.amount) | add),
+        total_visits: (map(.count) | add),
+        avg_per_visit: ((map(.amount) | add) / (map(.count) | add) | floor)
+      }' "$(data_file "$src")"
+    done | jq -sc .
+    return
+  fi
+
+  for src in assembly press jinsook; do
+    local label
+    case "$src" in
+      assembly) label="National Assembly (국회)" ;;
+      press)    label="Press Meals (언론)" ;;
+      jinsook)  label="Lee Jinsook (이진숙)" ;;
+    esac
+    local stats
+    stats=$(jq '{
+      n: length,
+      total: (map(.amount) | add),
+      visits: (map(.count) | add)
+    }' "$(data_file "$src")")
+    local n total visits
+    n=$(echo "$stats" | jq '.n')
+    total=$(echo "$stats" | jq '.total')
+    visits=$(echo "$stats" | jq '.visits')
+    echo "=== $label ==="
+    echo "  Restaurants: $n"
+    echo "  Total spent: $(fmt_won "$total")"
+    echo "  Total visits: $visits"
+    echo "  Avg per visit: $(fmt_won $((total / visits)))"
+    echo
+  done
+}
+
+cmd_help() {
+  cat <<'HELP'
+matzip - Find where Korean legislators dine on the government's card
+
+USAGE
+  matzip <command> [options]
+
+COMMANDS
+  nearby    <address|lat lng> [--km K] [-n N]   Find restaurants near a location
+  search    <query> [-n N]                       Search by name or address
+  top       [-n N] [--sort FIELD]                Rank restaurants
+  info      <name>                               Restaurant details + visitor list
+  member    <name> [-n N]                        Where did a legislator eat?
+  geocode   <address>                            Convert address to coordinates
+  stats                                          Dataset summary
+  help                                           Show this help
+  version                                        Show version
+
+GLOBAL OPTIONS
+  --source {all,assembly,press,jinsook}          Filter dataset (default: all)
+  --json                                         Output as JSON (agent-friendly)
+
+EXAMPLES
+  matzip nearby 서울 강남역 --km 3
+  matzip nearby 37.39 127.05 --km 1
+  matzip top -n 5 --sort amount
+  matzip search 강남
+  matzip member 김정재
+  matzip info 남도마루 --json
+
+ENVIRONMENT
+  MATZIP_DATA_DIR   Override data directory (default: <script_dir>/data)
+  MATZIP_OUTPUT     Default output mode: text or json (default: text)
+
+DATA SOURCE
+  https://restaurant.coroke.net/
+  Original reporting by OhmyNews and NewsRapa.
+HELP
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+need_jq
+
+case "${1:-help}" in
+  search)   shift; cmd_search "$@" ;;
+  top)      shift; cmd_top "$@" ;;
+  nearby)   shift; cmd_nearby "$@" ;;
+  info)     shift; cmd_info "$@" ;;
+  member)   shift; cmd_member "$@" ;;
+  geocode)  shift; cmd_geocode "$@" ;;
+  stats)    shift; cmd_stats "$@" ;;
+  help|-h|--help) cmd_help ;;
+  version|-V|--version) echo "matzip $VERSION" ;;
+  *) die "Unknown command: $1. Run 'matzip help' for usage." ;;
+esac
